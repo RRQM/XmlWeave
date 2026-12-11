@@ -146,6 +146,14 @@ Note copy = await formatter.DeserializeAsync(reader, NoteXmlSerializer.Deseriali
 
 `TransformAsync` 可以只转换 pipe 或 Stream 中的 XML。对于调用者**已经持有**且需要保留注释、命名空间和布局的 XML 树，`Write(Stream, XContainer, ...)` 提供可选适配，不复制或修改输入树；`RestoreText(XElement)` 明确原位还原选中值。核心模型序列化不依赖这些 DOM 适配入口。
 
+## 显式文档适配（0.2.3）
+
+无法直接映射为模型的 XML（例如需要编辑并保留注释的工程文件）可使用 `XmlWeaveDocument`。它集中提供禁止 DTD / 外部实体、不限制文档总长度的 reader/writer、显式树读取与写出、空值标记、文本校验与排版。`ReadElement` / `ReadDocument` 明确返回完整树；`EnumerateElements` 则只物化当前匹配子树。`FormatText` 通过节点复制处理编辑器已有字符串，不构建完整 DOM。`WriteFile` 使用同目录临时流、分块比较和原子替换，内容不变时保留文件时间。
+
+`XmlWeaveStreamSerializer` 负责 Stream 与生成器管线的所有权适配，提供同步兼容和异步入口；它只完成自己创建的管线，保留调用者的流。`XmlWeaveTreeSerializer` 在调用方明确需要树时，通过有界管线连接树与生成模型，避免临时文件或完整 XML 字节缓冲。两者均不改变生成器的默认契约。
+
+`XmlWeaveAttributeMap` 支持显式标量属性映射、缺省值、必填属性、未知属性拒绝、有限浮点数、decimal 精度和具名枚举。字段列表、默认值和领域校验由调用者声明；错误类别通过 `XmlWeaveAttributeError` 表达，可提供本地化诊断工厂。它不会反射业务对象。
+
 ## 模型契约
 
 - 标量默认映射为属性，复杂对象和集合映射为元素。`[XmlWeaveMember(Name = "id", Representation = XmlWeaveRepresentation.Element)]` 可重命名或改变标量表示，`[XmlWeaveIgnore]` 忽略成员。
