@@ -11,6 +11,37 @@ namespace XmlWeave.Tests;
 public sealed class DocumentAdapterTests
 {
     [Fact]
+    public async Task SeekableCompatibilityAdapterOwnsStagingAndKeepsCallerPipesOpen()
+    {
+        MemoryStream? staging = null;
+        var adapter = new XmlWeaveSeekableAdapter<string>(
+            (output, value, options) => XmlWeaveDocument.Write(output, new XElement("Legacy", value)),
+            (input, options) => XmlWeaveDocument.ReadElement(input).Value,
+            () => staging = new MemoryStream());
+        var value = "中文😀\r\n" + new string('x', 100000);
+        var xml = await TestPipes.Serialize(writer => adapter.SerializeAsync(writer, value));
+        Assert.NotNull(staging);
+        Assert.False(staging.CanRead);
+        var copy = await TestPipes.Parse(xml, reader => adapter.DeserializeAsync(reader));
+        Assert.Equal(value, copy);
+        Assert.False(staging.CanRead);
+    }
+
+    [Fact]
+    public async Task SeekableValidationFailureDoesNotWriteOrCompleteTheOutput()
+    {
+        var adapter = new XmlWeaveSeekableAdapter<string>(
+            (output, value, options) => XmlWeaveDocument.Write(output, new XElement("Legacy", value)),
+            (input, options) => throw new InvalidDataException("legacy validation failed"),
+            () => new MemoryStream());
+        var output = new CountingPipeWriter();
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () => await adapter.SerializeAsync(output, "value"));
+        Assert.Equal("legacy validation failed", error.Message);
+        Assert.Equal(0, output.Count);
+        Assert.False(output.Completed);
+    }
+
+    [Fact]
     public async Task GeneratedModelsAndTreesUseBoundedPipesWithoutClosingStreams()
     {
         var model = PipelineTests.Make();

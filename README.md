@@ -152,6 +152,8 @@ Note copy = await formatter.DeserializeAsync(reader, NoteXmlSerializer.Deseriali
 
 `XmlWeaveStreamSerializer` 负责 Stream 与生成器管线的所有权适配，提供同步兼容和异步入口；它只完成自己创建的管线，保留调用者的流。`XmlWeaveTreeSerializer` 在调用方明确需要树时，通过有界管线连接树与生成模型，避免临时文件或完整 XML 字节缓冲。两者均不改变生成器的默认契约。
 
+0.2.4 增加 `XmlWeaveSeekableAdapter<T>`，供调用方兼容自定义的同步、可定位 Stream codec。暂存流工厂由调用者提供，以便沿用应用目录策略；适配器拥有每次创建的暂存流，负责验证、分块复制和释放。同步回调返回前无法强制中断，因此新代码优先直接使用生成器异步入口。
+
 `XmlWeaveAttributeMap` 支持显式标量属性映射、缺省值、必填属性、未知属性拒绝、有限浮点数、decimal 精度和具名枚举。字段列表、默认值和领域校验由调用者声明；错误类别通过 `XmlWeaveAttributeError` 表达，可提供本地化诊断工厂。它不会反射业务对象。
 
 ## 模型契约
