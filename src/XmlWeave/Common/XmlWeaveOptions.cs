@@ -2,32 +2,49 @@ using System;
 
 namespace XmlWeave;
 
-/// <summary>读取和写入的资源限制及序列化格式。</summary>
+/// <summary>Streaming resource limits. Total document length is independent of buffer sizes.</summary>
 public sealed class XmlWeaveOptions
 {
-    /// <summary>最大 XML 字符数，默认一千万。</summary>
-    public long MaxCharacters { get; init; } = 10_000_000;
-    /// <summary>最大元素深度，默认六十四。</summary>
+    internal static readonly XmlWeaveOptions Default = new();
+    /// <summary>Maximum serialized UTF-16 characters, including markup.</summary>
+    public long MaxCharacters { get; init; } = long.MaxValue;
+    /// <summary>Maximum element depth.</summary>
     public int MaxDepth { get; init; } = 64;
-    /// <summary>元素之间换行，默认关闭；不在标量文本内添加空白。</summary>
+    /// <summary>Maximum characters in an XML name.</summary>
+    public int MaxNameCharacters { get; init; } = 1024;
+    /// <summary>Maximum live names and namespace metadata, independent of text size.</summary>
+    public int MaxMetadataCharacters { get; init; } = 65536;
+    /// <summary>Maximum attributes on one element.</summary>
+    public int MaxAttributesPerElement { get; init; } = 256;
+    /// <summary>Maximum materialized string or converter value; does not limit chunked text.</summary>
+    public int MaxValueCharacters { get; init; } = int.MaxValue;
+    /// <summary>Maximum built-in or custom scalar lexical length.</summary>
+    public int MaxScalarCharacters { get; init; } = 4096;
+    /// <summary>Decoded text chunk size.</summary>
+    public int TextChunkCharacters { get; init; } = 4096;
+    /// <summary>Flush after approximately this many bytes; bounded markup may exceed it.</summary>
+    public int FlushThresholdBytes { get; init; } = 16384;
+    /// <summary>Insert newlines between elements.</summary>
     public bool NewLineOnElements { get; init; }
-    /// <summary>对新增的格式化行按元素深度缩进，默认关闭；不单独启用换行。</summary>
+    /// <summary>Indent formatting lines.</summary>
     public bool Indent { get; init; }
-    /// <summary>每个属性独占一行，默认关闭，可独立于元素换行使用。</summary>
+    /// <summary>Insert newlines before attributes.</summary>
     public bool NewLineOnAttributes { get; init; }
-    /// <summary>每级缩进字符，默认两个空格；仅允许空格和制表符。</summary>
+    /// <summary>Spaces or tabs used for indentation.</summary>
     public string IndentChars { get; init; } = "  ";
-    /// <summary>格式化换行符，默认 LF；支持 LF、CRLF 和 CR。</summary>
+    /// <summary>XML line separator.</summary>
     public string NewLineChars { get; init; } = "\n";
-    /// <summary>验证限制及格式参数。</summary>
+    /// <summary>Validate all limits before touching input or output.</summary>
     public void Validate()
     {
-        if (MaxCharacters <= 0 || MaxDepth <= 0)
+        if (MaxCharacters <= 0 || MaxDepth <= 0 || MaxNameCharacters <= 0 || MaxMetadataCharacters < MaxNameCharacters
+            || MaxAttributesPerElement <= 0 || MaxValueCharacters <= 0 || MaxScalarCharacters <= 0
+            || TextChunkCharacters < 8 || TextChunkCharacters > 1048576 || FlushThresholdBytes < 32)
             throw new ArgumentOutOfRangeException(nameof(XmlWeaveOptions));
         ArgumentNullException.ThrowIfNull(IndentChars);
         foreach (char c in IndentChars)
-            if (c is not (' ' or '\t')) throw new ArgumentException("缩进仅允许空格和制表符。", nameof(IndentChars));
-        if (NewLineChars is not ("\n" or "\r\n" or "\r"))
-            throw new ArgumentException("换行符必须为 LF、CRLF 或 CR。", nameof(NewLineChars));
+            if (c is not (' ' or '\t')) throw new ArgumentException("Indentation must contain spaces or tabs.");
+        if (IndentChars.Length > MaxNameCharacters) throw new ArgumentException("Indentation is too long.");
+        if (NewLineChars is not ("\n" or "\r" or "\r\n")) throw new ArgumentException("Invalid newline.");
     }
 }

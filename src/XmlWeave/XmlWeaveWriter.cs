@@ -1,561 +1,221 @@
 using System;
 using System.Buffers;
-using System.Globalization;
-using System.IO;
+using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 
 namespace XmlWeave;
 
-/// <summary>Writes UTF-8 XML directly to a caller-owned buffer writer without document buffering.</summary>
-/// <remarks>
-/// Names must be trusted, prevalidated XML names (as supplied by generated serializers).
-/// Callers must balance element names, Enter/Exit calls, and dispose this value exactly once;
-/// do not copy it after Enter has rented storage. The output is not disposed or flushed.
-/// Limits count serialized UTF-16 characters, including markup and character references.
-/// </remarks>
-public ref struct XmlWeaveWriter
+/// <summary>
+/// Single-consumer UTF-8 XML writer. Queue one operation, then await DrainAsync before the next.
+/// Text memory is borrowed until DrainAsync completes. The caller owns and completes the pipe.
+/// </summary>
+public sealed class XmlWeaveWriter : IDisposable
 {
-    private readonly IBufferWriter<byte> _output;
-    private readonly long _maxCharacters;
-    private readonly int _maxDepth;
-    private readonly bool _newLineOnElements;
-    private readonly bool _newLineOnAttributes;
-    private readonly bool _indent;
-    private readonly string _indentChars;
-    private readonly string _newLineChars;
-    private byte[]? _content;
-    private long _characters;
-    private int _depth;
-    private bool _startOpen;
-    private bool _disposed;
-    private object[]? _active;
-    private int _activeCount;
-
-    /// <summary>Creates a writer using caller-owned output and optional resource limits.</summary>
-    public XmlWeaveWriter(IBufferWriter<byte> output, XmlWeaveOptions? options = null)
+    private static readonly SearchValues<char> PlainAscii = SearchValues.Create(" !#$%()*+,-./0123456789:;=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    private readonly PipeWriter _output;
+    private readonly XmlWeaveOptions _options;
+    private ReadOnlyMemory<char> _pending;
+    private bool _attribute, _closeQuote, _startOpen, _disposed;
+    private long _characters, _bytes, _flushed;
+    private int _depth, _activeCount;
+    private object[] _active;
+    private byte[] _content;
+    private string?[] _names;
+    /// <summary>Create a writer over a caller-owned pipe.</summary>
+    public XmlWeaveWriter(PipeWriter output, XmlWeaveOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(output);
-        options?.Validate();
-        _output = output;
-        _maxCharacters = options?.MaxCharacters ?? 10_000_000;
-        _maxDepth = options?.MaxDepth ?? 64;
-        _newLineOnElements = options?.NewLineOnElements ?? false;
-        _newLineOnAttributes = options?.NewLineOnAttributes ?? false;
-        _indent = options?.Indent ?? false;
-        _indentChars = options?.IndentChars ?? "  ";
-        _newLineChars = options?.NewLineChars ?? "\n";
-        _content = null;
-        _characters = 0;
-        _depth = 0;
-        _startOpen = false;
-        _disposed = false;
-        _active = null;
-        _activeCount = 0;
+        _options = options ?? XmlWeaveOptions.Default; _options.Validate(); _output = output;
+        int capacity = Math.Min(16, _options.MaxDepth);
+        _active = ArrayPool<object>.Shared.Rent(capacity);
+        _content = ArrayPool<byte>.Shared.Rent(capacity);
+        _names = ArrayPool<string?>.Shared.Rent(capacity);
     }
-
-    /// <summary>Writes an opening tag and increments the XML nesting depth.</summary>
+    /// <summary>Total UTF-8 bytes written.</summary>
+    public long BytesWritten => _bytes;
+    /// <summary>Reusable scalar formatting storage, returned on disposal.</summary>
+    public Span<char> ScalarBuffer
+    {
+        get { Check(); _scalar ??= ArrayPool<char>.Shared.Rent(_options.MaxScalarCharacters); return _scalar.AsSpan(0, _options.MaxScalarCharacters); }
+    }
+    private char[]? _scalar;
+    private void Check()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_pending.IsEmpty || _closeQuote) throw Error("Drain the pending operation first.");
+    }
+    /// <summary>Open an element. XML names are validated before writing.</summary>
     public void StartElement(string name)
     {
-        CheckDisposed();
-        ArgumentNullException.ThrowIfNull(name);
-        if (_depth >= _maxDepth) throw Error("Maximum XML depth exceeded.");
-        if (_newLineOnElements) EnsureContentCapacity();
+        Check(); XmlConvert.VerifyName(name);
+        if (name.Length > _options.MaxNameCharacters || _depth >= _options.MaxDepth) throw Error("Maximum XML structure size exceeded.");
         CloseStart();
-        if (_newLineOnElements && _depth > 0)
+        if (_options.NewLineOnElements && _depth > 0)
         {
-            if ((_content![_depth - 1] & 1) == 0) WriteLine(_depth);
+            if ((_content[_depth - 1] & 1) == 0) Line(_depth);
             _content[_depth - 1] |= 2;
         }
-        Raw("<");
-        Raw(name);
-        if (_newLineOnElements) _content![_depth] = 0;
-        _depth++;
-        _startOpen = true;
+        XmlWeaveReader.Grow(ref _content, _depth + 1, _options.MaxDepth);
+        XmlWeaveReader.Grow(ref _names, _depth + 1, _options.MaxDepth);
+        _content[_depth] = 0; _names[_depth++] = name;
+        Raw("<"); Raw(name); _startOpen = true;
     }
-
-    /// <summary>Closes the currently open start tag.</summary>
-    public void EndStartElement()
-    {
-        CheckDisposed();
-        if (!_startOpen) throw Error("No open start element.");
-        CloseStart();
-    }
-
-    /// <summary>Writes an explicit closing tag and decrements the XML nesting depth.</summary>
+    /// <summary>Finish the current opening tag.</summary>
+    public void EndStartElement() { Check(); if (!_startOpen) throw Error("No open start tag."); CloseStart(); }
+    /// <summary>Close the current element, checking its name.</summary>
     public void EndElement(string name)
     {
-        CheckDisposed();
-        ArgumentNullException.ThrowIfNull(name);
-        if (_depth == 0) throw Error("No element to close.");
+        Check();
+        if (_depth == 0 || _names[_depth - 1] != name) throw Error("Mismatched end element.");
         CloseStart();
-        if (_newLineOnElements && _content![_depth - 1] == 2) WriteLine(_depth - 1);
-        Raw("</");
-        Raw(name);
-        Raw(">");
-        _depth--;
+        if (_options.NewLineOnElements && _content[_depth - 1] == 2) Line(_depth - 1);
+        Raw("</"); Raw(name); Raw(">"); _names[--_depth] = null;
     }
-
-    /// <summary>Writes an escaped attribute inside the currently open start tag.</summary>
-    public void Attribute(string name, scoped ReadOnlySpan<char> value)
+    private void BeginAttribute(string name)
     {
-        CheckDisposed();
-        ArgumentNullException.ThrowIfNull(name);
-        if (!_startOpen) throw Error("Attributes require an open start element.");
-        if (_newLineOnAttributes) WriteLine(_depth);
-        else Raw(" ");
-        Raw(name);
-        Raw("=\"");
-        Escaped(value, true);
-        Raw("\"");
+        Check(); XmlConvert.VerifyName(name);
+        if (name.Length > _options.MaxNameCharacters || !_startOpen) throw Error("Invalid attribute position or name length.");
+        if (_options.NewLineOnAttributes) Line(_depth); else Raw(" ");
+        Raw(name); Raw("=\"");
     }
-
-    /// <summary>Writes escaped XML text, preserving carriage returns with character references.</summary>
-    public void Text(scoped ReadOnlySpan<char> value)
+    /// <summary>Queue a string attribute without copying it.</summary>
+    public void Attribute(string name, string value)
     {
-        CheckDisposed();
-        if (_depth == 0) throw Error("Text requires an element.");
-        CloseStart();
-        if (_newLineOnElements) _content![_depth - 1] |= 1;
-        Escaped(value, false);
+        ArgumentNullException.ThrowIfNull(value); BeginAttribute(name);
+        _pending = value.AsMemory(); _attribute = true; _closeQuote = true;
     }
-
-    /// <summary>Writes an empty element carrying the XmlWeave null marker.</summary>
+    /// <summary>Write a bounded scalar attribute synchronously. Drain before another operation.</summary>
+    public void Attribute(string name, ReadOnlySpan<char> value)
+    {
+        if (value.Length > _options.MaxScalarCharacters) throw Error("Scalar too large; use chunked text.");
+        BeginAttribute(name); Escaped(value, true); Raw("\"");
+    }
+    private void BeginText()
+    {
+        Check(); if (_depth == 0) throw Error("Text requires an element."); CloseStart(); _content[_depth - 1] |= 1;
+    }
+    /// <summary>Queue arbitrary text. Memory must remain valid until DrainAsync completes.</summary>
+    public void Text(ReadOnlyMemory<char> value) { BeginText(); _pending = value; _attribute = false; }
+    /// <summary>Queue a string without copying.</summary>
+    public void Text(string value) { ArgumentNullException.ThrowIfNull(value); Text(value.AsMemory()); }
+    /// <summary>Write bounded scalar text.</summary>
+    public void ScalarText(ReadOnlySpan<char> value)
+    {
+        if (value.Length > _options.MaxScalarCharacters) throw Error("Scalar too large.");
+        BeginText(); Escaped(value, false);
+    }
+    internal void Surrogate(char high, char low)
+    {
+        BeginText(); Span<char> pair = stackalloc char[2] { high, low }; Escaped(pair, false);
+    }
+    /// <summary>Write the canonical null marker.</summary>
     public void NullElement(string name)
     {
         StartElement(name);
-        Attribute("xmlns:p", "urn:xmlweave:null");
-        Attribute("p:nil", "true");
+        BeginAttribute("xmlns:p"); Raw("urn:xmlweave:null"); Raw("\"");
+        BeginAttribute("p:nil"); Raw("true"); Raw("\"");
         EndElement(name);
     }
-
-    /// <summary>Tracks the active reference path, allowing shared references outside that path.</summary>
+    /// <summary>Track the current object reference path without allocating a hash set.</summary>
     public void Enter(object value)
     {
-        CheckDisposed();
-        ArgumentNullException.ThrowIfNull(value);
-        if (_activeCount >= _maxDepth) throw Error("Maximum object depth exceeded.");
-        for (int i = 0; i < _activeCount; i++)
-            if (ReferenceEquals(_active![i], value)) throw Error("An object reference cycle was detected.");
-        if (_active is null)
-            _active = ArrayPool<object>.Shared.Rent(Math.Min(_maxDepth, 64));
-        else if (_activeCount == _active.Length)
+        Check();
+        for (int i = 0; i < _activeCount; i++) if (ReferenceEquals(_active[i], value)) throw Error("Object reference cycle.");
+        if (_activeCount >= _options.MaxDepth) throw Error("Maximum object depth exceeded.");
+        XmlWeaveReader.Grow(ref _active, _activeCount + 1, _options.MaxDepth); _active[_activeCount++] = value;
+    }
+    /// <summary>Leave the current object reference path.</summary>
+    public void Exit() { Check(); if (_activeCount == 0) throw Error("No active object."); _active[--_activeCount] = null!; }
+    /// <summary>Finish queued text, flushing and awaiting backpressure at bounded intervals.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask DrainAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        while (!_pending.IsEmpty)
         {
-            int capacity = (int)Math.Min(_maxDepth, (long)_active.Length * 2);
-            object[] next = ArrayPool<object>.Shared.Rent(capacity);
-            Array.Copy(_active, next, _activeCount);
-            ArrayPool<object>.Shared.Return(_active, clearArray: true);
-            _active = next;
+            int length = Math.Min(_pending.Length, Math.Min(_options.TextChunkCharacters, Math.Max(2, _options.FlushThresholdBytes / 6)));
+            if (length < _pending.Length && char.IsHighSurrogate(_pending.Span[length - 1])) length--;
+            Escaped(_pending.Span[..length], _attribute); _pending = _pending[length..];
+            if (_bytes - _flushed >= _options.FlushThresholdBytes) await FlushCoreAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
         }
-        _active[_activeCount++] = value;
+        if (_closeQuote) { Raw("\""); _closeQuote = false; }
+        if (_bytes - _flushed >= _options.FlushThresholdBytes) await FlushCoreAsync(cancellationToken).ConfigureAwait(false);
     }
-
-    /// <summary>Removes the most recently entered reference from the active path.</summary>
-    public void Exit()
+    /// <summary>Drain and publish all bytes. Does not complete the pipe.</summary>
+    public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
-        CheckDisposed();
-        if (_activeCount == 0) throw Error("No active object to exit.");
-        _active![--_activeCount] = null!;
+        await DrainAsync(cancellationToken).ConfigureAwait(false);
+        await FlushCoreAsync(cancellationToken).ConfigureAwait(false);
     }
-
-    /// <summary>Returns pooled storage without closing the caller-owned output.</summary>
-    public void Dispose()
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask FlushCoreAsync(CancellationToken cancellationToken)
     {
-        if (_active is not null)
-        {
-            ArrayPool<object>.Shared.Return(_active, clearArray: true);
-            _active = null;
-        }
-        if (_content is not null)
-        {
-            ArrayPool<byte>.Shared.Return(_content);
-            _content = null;
-        }
-        _activeCount = 0;
-        _disposed = true;
+        FlushResult result = await _output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        if (result.IsCanceled) throw new OperationCanceledException(cancellationToken);
+        if (result.IsCompleted) throw new System.IO.IOException("The output reader completed before serialization finished.");
+        _flushed = _bytes;
     }
-
-    private void EnsureContentCapacity()
+    private void CloseStart() { if (_startOpen) { Raw(">"); _startOpen = false; } }
+    private void Line(int depth)
     {
-        if (_content is null) _content = ArrayPool<byte>.Shared.Rent(Math.Min(_maxDepth, 64));
-        else if (_depth == _content.Length)
-        {
-            byte[] next = ArrayPool<byte>.Shared.Rent((int)Math.Min(_maxDepth, (long)_content.Length * 2));
-            _content.AsSpan(0, _depth).CopyTo(next);
-            ArrayPool<byte>.Shared.Return(_content);
-            _content = next;
-        }
+        Raw(_options.NewLineChars);
+        if (_options.Indent) for (int i = 0; i < depth; i++) Raw(_options.IndentChars);
     }
-
-    private void WriteLine(int depth)
+    private void Escaped(ReadOnlySpan<char> value, bool attribute)
     {
-        Raw(_newLineChars);
-        if (_indent)
-            for (int i = 0; i < depth; i++) Raw(_indentChars);
-    }
-
-    private void CloseStart()
-    {
-        if (!_startOpen) return;
-        Raw(">");
-        _startOpen = false;
-    }
-
-    private void CheckDisposed()
-    {
-        if (_disposed) throw new ObjectDisposedException(nameof(XmlWeaveWriter));
-    }
-
-    private static XmlWeaveException Error(string message) => new(message, "/", 0, 0);
-
-    private void Count(int count)
-    {
-        if (count > _maxCharacters - _characters) throw Error("Maximum XML character count exceeded.");
-        _characters += count;
-    }
-
-    private void Escaped(scoped ReadOnlySpan<char> value, bool attribute)
-    {
+        int start = 0;
         for (int i = 0; i < value.Length; i++)
         {
+            if (value[i] <= 127)
+            {
+                int plain = value[i..].IndexOfAnyExcept(PlainAscii);
+                if (plain < 0) break;
+                i += plain;
+            }
             char c = value[i];
-            switch (c)
+            ReadOnlySpan<byte> escaped = c switch { '&' => "&amp;"u8, '<' => "&lt;"u8, '>' => "&gt;"u8,
+                '"' when attribute => "&quot;"u8, '\r' => "&#xD;"u8, '\n' when attribute => "&#xA;"u8, '\t' when attribute => "&#x9;"u8, _ => default };
+            if (!escaped.IsEmpty)
             {
-                case '&': Raw("&amp;"); break;
-                case '<': Raw("&lt;"); break;
-                case '>': Raw("&gt;"); break;
-                case '"' when attribute: Raw("&quot;"); break;
-                case '\r': Raw("&#xD;"); break;
-                case '\n' when attribute: Raw("&#xA;"); break;
-                case '\t' when attribute: Raw("&#x9;"); break;
-                default:
-                    if (char.IsHighSurrogate(c) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
-                    {
-                        Raw(value.Slice(i, 2));
-                        i++;
-                    }
-                    else if (char.IsSurrogate(c) || (c < ' ' && c != '\t' && c != '\n') || c >= '\uFFFE')
-                        throw Error("Invalid XML 1.0 character.");
-                    else
-                        Raw(value.Slice(i, 1));
-                    break;
+                Raw(value[start..i]);
+                if (escaped.Length > _options.MaxCharacters - _characters) throw Error("Maximum XML character count exceeded.");
+                _characters += escaped.Length; escaped.CopyTo(_output.GetSpan(escaped.Length)); _output.Advance(escaped.Length);
+                _bytes = checked(_bytes + escaped.Length); start = i + 1;
             }
-        }
-    }
-
-    private void Raw(scoped ReadOnlySpan<char> value)
-    {
-        Count(value.Length);
-        for (int i = 0; i < value.Length; i++)
-        {
-            uint c = value[i];
-            if (c <= 0x7F)
+            else if (char.IsHighSurrogate(c))
             {
-                // Keep size hints bounded even for very large generated names or values.
-                int length = 1;
-                while (length < 128 && i + length < value.Length && value[i + length] <= 0x7F) length++;
-                Span<byte> bytes = _output.GetSpan(length);
-                for (int j = 0; j < length; j++) bytes[j] = (byte)value[i + j];
-                _output.Advance(length);
-                i += length - 1;
+                if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1])) throw Error("Invalid UTF-16 surrogate."); i++;
             }
-            else if (c <= 0x7FF)
-            {
-                Span<byte> bytes = _output.GetSpan(2);
-                bytes[0] = (byte)(0xC0 | (c >> 6));
-                bytes[1] = (byte)(0x80 | (c & 0x3F));
-                _output.Advance(2);
-            }
-            else if (char.IsHighSurrogate((char)c) && i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
-            {
-                c = (uint)char.ConvertToUtf32((char)c, value[++i]);
-                Span<byte> bytes = _output.GetSpan(4);
-                bytes[0] = (byte)(0xF0 | (c >> 18));
-                bytes[1] = (byte)(0x80 | ((c >> 12) & 0x3F));
-                bytes[2] = (byte)(0x80 | ((c >> 6) & 0x3F));
-                bytes[3] = (byte)(0x80 | (c & 0x3F));
-                _output.Advance(4);
-            }
-            else
-            {
-                if (char.IsSurrogate((char)c)) throw Error("Invalid XML 1.0 character.");
-                Span<byte> bytes = _output.GetSpan(3);
-                bytes[0] = (byte)(0xE0 | (c >> 12));
-                bytes[1] = (byte)(0x80 | ((c >> 6) & 0x3F));
-                bytes[2] = (byte)(0x80 | (c & 0x3F));
-                _output.Advance(3);
-            }
+            else if (!XmlWeaveReader.IsXmlCharacter(c)) throw Error("Invalid XML character.");
         }
+        Raw(value[start..]);
     }
-}
-
-/// <summary>Allocation-free, invariant XML scalar lexical conversions for generated serializers.</summary>
-public static class XmlWeaveScalar
-{
-    /// <summary>Formats a boolean using the XML true/false lexical representation.</summary>
-    public static ReadOnlySpan<char> Format(bool value, Span<char> destination)
+    private void Raw(ReadOnlySpan<char> value)
     {
-        ReadOnlySpan<char> text = value ? "true" : "false";
-        if (!text.TryCopyTo(destination)) throw new ArgumentException("Scalar destination is too small.", nameof(destination));
-        return destination[..text.Length];
-    }
-
-    /// <summary>Formats a supported scalar into caller-owned storage using XML lexical conventions.</summary>
-    public static ReadOnlySpan<char> Format<T>(T value, Span<char> destination) where T : ISpanFormattable
-    {
-        if (typeof(T) == typeof(bool)) return Format(Unsafe.As<T, bool>(ref value), destination);
-        if (typeof(T) == typeof(TimeSpan)) return FormatDuration(Unsafe.As<T, TimeSpan>(ref value), destination);
-        ReadOnlySpan<char> special = default;
-        if (typeof(T) == typeof(double))
+        if (value.Length > _options.MaxCharacters - _characters) throw Error("Maximum XML character count exceeded.");
+        _characters += value.Length;
+        while (!value.IsEmpty)
         {
-            double number = Unsafe.As<T, double>(ref value);
-            special = double.IsPositiveInfinity(number) ? "INF" : double.IsNegativeInfinity(number) ? "-INF" : double.IsNaN(number) ? "NaN" : default;
-        }
-        else if (typeof(T) == typeof(float))
-        {
-            float number = Unsafe.As<T, float>(ref value);
-            special = float.IsPositiveInfinity(number) ? "INF" : float.IsNegativeInfinity(number) ? "-INF" : float.IsNaN(number) ? "NaN" : default;
-        }
-        if (!special.IsEmpty)
-        {
-            if (!special.TryCopyTo(destination)) throw new ArgumentException("Scalar destination is too small.", nameof(destination));
-            return destination[..special.Length];
-        }
-        ReadOnlySpan<char> format = typeof(T) == typeof(DateTime) ? "yyyy-MM-ddTHH:mm:ss.FFFFFFFK"
-            : typeof(T) == typeof(DateTimeOffset) ? (Unsafe.As<T, DateTimeOffset>(ref value).Offset == TimeSpan.Zero
-                ? "yyyy-MM-ddTHH:mm:ss.FFFFFFF'Z'" : "yyyy-MM-ddTHH:mm:ss.FFFFFFFzzz")
-            : typeof(T) == typeof(DateOnly) || typeof(T) == typeof(TimeOnly) ? "O"
-            : typeof(T) == typeof(float) || typeof(T) == typeof(double) ? "R" : default;
-        if (!value.TryFormat(destination, out int written, format, CultureInfo.InvariantCulture))
-            throw new ArgumentException("Scalar destination is too small.", nameof(destination));
-        return destination[..written];
-    }
-
-    /// <summary>Parses an invariant XML scalar, including XML floating-point values and durations.</summary>
-    public static T Parse<T>(ReadOnlySpan<char> value) where T : ISpanParsable<T>
-    {
-        value = TrimXmlWhitespace(value);
-        if (typeof(T) == typeof(bool))
-        {
-            bool result = value.SequenceEqual("true") || value.SequenceEqual("1") ? true
-                : value.SequenceEqual("false") || value.SequenceEqual("0") ? false
-                : throw new FormatException("Invalid XML boolean.");
-            return Unsafe.As<bool, T>(ref result);
-        }
-        if (typeof(T) == typeof(TimeSpan))
-        {
-            TimeSpan result = ParseDuration(value);
-            return Unsafe.As<TimeSpan, T>(ref result);
-        }
-        if (typeof(T) == typeof(double))
-        {
-            double result = value.SequenceEqual("INF") ? double.PositiveInfinity
-                : value.SequenceEqual("-INF") ? double.NegativeInfinity
-                : double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
-            return Unsafe.As<double, T>(ref result);
-        }
-        if (typeof(T) == typeof(float))
-        {
-            float result = value.SequenceEqual("INF") ? float.PositiveInfinity
-                : value.SequenceEqual("-INF") ? float.NegativeInfinity
-                : float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
-            return Unsafe.As<float, T>(ref result);
-        }
-        if (typeof(T) == typeof(DateTime))
-        {
-            DateTime result = DateTime.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-            return Unsafe.As<DateTime, T>(ref result);
-        }
-        if (typeof(T) == typeof(DateTimeOffset))
-        {
-            DateTimeOffset result = DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.None);
-            return Unsafe.As<DateTimeOffset, T>(ref result);
-        }
-        return T.Parse(value, CultureInfo.InvariantCulture);
-    }
-
-    private static ReadOnlySpan<char> TrimXmlWhitespace(ReadOnlySpan<char> value)
-    {
-        int start = 0, end = value.Length;
-        while (start < end && value[start] is ' ' or '\t' or '\r' or '\n') start++;
-        while (end > start && value[end - 1] is ' ' or '\t' or '\r' or '\n') end--;
-        return value[start..end];
-    }
-
-    private static ReadOnlySpan<char> FormatDuration(TimeSpan value, Span<char> destination)
-    {
-        // Work unsigned so TimeSpan.MinValue can be formatted without negation overflow.
-        long signedTicks = value.Ticks;
-        ulong ticks = signedTicks < 0 ? (ulong)(-(signedTicks + 1)) + 1 : (ulong)signedTicks;
-        int position = 0;
-        if (signedTicks < 0) Append("-", destination, ref position);
-        Append("P", destination, ref position);
-        ulong days = ticks / TimeSpan.TicksPerDay;
-        ticks %= TimeSpan.TicksPerDay;
-        if (days != 0) AppendNumber(days, "D", destination, ref position);
-        if (ticks != 0 || days == 0)
-        {
-            Append("T", destination, ref position);
-            ulong hours = ticks / TimeSpan.TicksPerHour;
-            ticks %= TimeSpan.TicksPerHour;
-            ulong minutes = ticks / TimeSpan.TicksPerMinute;
-            ticks %= TimeSpan.TicksPerMinute;
-            if (hours != 0) AppendNumber(hours, "H", destination, ref position);
-            if (minutes != 0) AppendNumber(minutes, "M", destination, ref position);
-            if (ticks != 0 || (hours == 0 && minutes == 0))
-            {
-                AppendNumber(ticks / TimeSpan.TicksPerSecond, "", destination, ref position);
-                ulong fraction = ticks % TimeSpan.TicksPerSecond;
-                if (fraction != 0)
-                {
-                    Span<char> digits = stackalloc char[7];
-                    fraction.TryFormat(digits, out _, "D7", CultureInfo.InvariantCulture);
-                    int length = 7;
-                    while (digits[length - 1] == '0') length--;
-                    Append(".", destination, ref position);
-                    Append(digits[..length], destination, ref position);
-                }
-                Append("S", destination, ref position);
-            }
-        }
-        return destination[..position];
-    }
-
-    private static void Append(ReadOnlySpan<char> text, Span<char> destination, ref int position)
-    {
-        if (!text.TryCopyTo(destination[position..])) throw new ArgumentException("Scalar destination is too small.", nameof(destination));
-        position += text.Length;
-    }
-
-    private static void AppendNumber(ulong number, ReadOnlySpan<char> suffix, Span<char> destination, ref int position)
-    {
-        if (!number.TryFormat(destination[position..], out int written, default, CultureInfo.InvariantCulture))
-            throw new ArgumentException("Scalar destination is too small.", nameof(destination));
-        position += written;
-        Append(suffix, destination, ref position);
-    }
-
-    private static TimeSpan ParseDuration(ReadOnlySpan<char> value)
-    {
-        int index = 0;
-        bool negative = index < value.Length && value[index] == '-';
-        if (negative) index++;
-        if (index == value.Length || value[index++] != 'P') throw new FormatException("Invalid XML duration.");
-        bool time = false, any = false, timeComponent = false;
-        int previous = 0;
-        ulong years = 0, months = 0, days = 0, hours = 0, minutes = 0, seconds = 0, fraction = 0;
-        checked
-        {
-            while (index < value.Length)
-            {
-                if (value[index] == 'T' && !time)
-                {
-                    time = true;
-                    index++;
-                    if (index == value.Length) throw new FormatException("Invalid XML duration.");
-                }
-                int start = index;
-                ulong number = 0;
-                while (index < value.Length && value[index] is >= '0' and <= '9')
-                    number = number * 10 + (uint)(value[index++] - '0');
-                bool digits = index != start;
-                bool fractional = index < value.Length && value[index] == '.';
-                if (fractional)
-                {
-                    index++;
-                    int count = 0;
-                    while (index < value.Length && value[index] is >= '0' and <= '9')
-                    {
-                        if (count < 7) fraction = fraction * 10 + (uint)(value[index] - '0');
-                        count++;
-                        index++;
-                    }
-                    if (!digits && count == 0) throw new FormatException("Invalid XML duration.");
-                    for (; count < 7; count++) fraction *= 10;
-                }
-                else if (!digits) throw new FormatException("Invalid XML duration.");
-                if (index == value.Length) throw new FormatException("Invalid XML duration.");
-                char unit = value[index++];
-                int order = !time ? unit switch { 'Y' => 1, 'M' => 2, 'D' => 3, _ => 0 }
-                    : unit switch { 'H' => 4, 'M' => 5, 'S' => 6, _ => 0 };
-                if (order <= previous || (fractional && order != 6)) throw new FormatException("Invalid XML duration.");
-                previous = order;
-                any = true;
-                timeComponent |= time;
-                switch (order)
-                {
-                    case 1: years = number; break;
-                    case 2: months = number; break;
-                    case 3: days = number; break;
-                    case 4: hours = number; break;
-                    case 5: minutes = number; break;
-                    case 6: seconds = number; break;
-                }
-            }
-            if (!any || (time && !timeComponent)) throw new FormatException("Invalid XML duration.");
-            ulong totalDays = (years + months / 12) * 365 + months % 12 * 30 + days;
-            ulong ticks = (((totalDays * 24 + hours) * 60 + minutes) * 60 + seconds) * TimeSpan.TicksPerSecond + fraction;
-            ulong maximum = negative ? (ulong)long.MaxValue + 1 : (ulong)long.MaxValue;
-            if (ticks > maximum) throw new OverflowException("XML duration exceeds TimeSpan range.");
-            long result = negative ? (ticks == maximum ? long.MinValue : -(long)ticks) : (long)ticks;
-            return new TimeSpan(result);
+            int length = Math.Min(value.Length, 1024);
+            if (length < value.Length && char.IsHighSurrogate(value[length - 1])) length--;
+            Span<byte> bytes = _output.GetSpan(Encoding.UTF8.GetByteCount(value[..length]));
+            int count = Encoding.UTF8.GetBytes(value[..length], bytes);
+            _output.Advance(count); _bytes = checked(_bytes + count); value = value[length..];
         }
     }
-}
-
-/// <summary>Streams each Advance synchronously, leaving the caller's stream open.</summary>
-public sealed class XmlWeaveStreamBufferWriter : IBufferWriter<byte>, IDisposable
-{
-    private readonly Stream _stream;
-    private byte[]? _buffer;
-
-    /// <summary>Creates a pooled staging adapter for a caller-owned stream.</summary>
-    public XmlWeaveStreamBufferWriter(Stream stream)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        _stream = stream;
-        _buffer = ArrayPool<byte>.Shared.Rent(4096);
-    }
-
-    /// <summary>Writes the specified number of staged bytes synchronously to the stream.</summary>
-    public void Advance(int count)
-    {
-        byte[] buffer = Buffer;
-        if ((uint)count > (uint)buffer.Length) throw new ArgumentOutOfRangeException(nameof(count));
-        _stream.Write(buffer.AsSpan(0, count));
-    }
-
-    /// <summary>Returns staging memory containing at least the requested number of bytes.</summary>
-    public Memory<byte> GetMemory(int sizeHint = 0)
-    {
-        EnsureCapacity(sizeHint);
-        return Buffer;
-    }
-
-    /// <summary>Returns a staging span containing at least the requested number of bytes.</summary>
-    public Span<byte> GetSpan(int sizeHint = 0)
-    {
-        EnsureCapacity(sizeHint);
-        return Buffer;
-    }
-
-    /// <summary>Returns pooled storage without closing the caller-owned output.</summary>
+    private static XmlWeaveException Error(string message) => new(message, "/", 0, 0);
+    /// <summary>Release state without flushing or completing the caller's pipe.</summary>
     public void Dispose()
     {
-        byte[]? buffer = _buffer;
-        _buffer = null;
-        if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
-    }
-
-    private byte[] Buffer => _buffer ?? throw new ObjectDisposedException(nameof(XmlWeaveStreamBufferWriter));
-
-    private void EnsureCapacity(int sizeHint)
-    {
-        if (sizeHint < 0) throw new ArgumentOutOfRangeException(nameof(sizeHint));
-        byte[] buffer = Buffer;
-        if (sizeHint <= buffer.Length) return;
-        byte[] next = ArrayPool<byte>.Shared.Rent(sizeHint);
-        _buffer = next;
-        ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        if (_disposed) return; _disposed = true;
+        ArrayPool<object>.Shared.Return(_active, true); ArrayPool<string?>.Shared.Return(_names, true); ArrayPool<byte>.Shared.Return(_content);
+        if (_scalar != null) ArrayPool<char>.Shared.Return(_scalar);
+        _pending = default;
     }
 }

@@ -1,10 +1,12 @@
+using System;
+
 namespace XmlWeave;
 
-/// <summary>将自定义类型显式映射为字符串，不需要反射。</summary>
+/// <summary>Invariant scalar conversion without intermediate strings. Instances must be thread safe.</summary>
 public interface IXmlWeaveConverter<T>
 {
-    /// <summary>生成文化无关的字符串。</summary>
-    string Format(T value);
-    /// <summary>解析字符串，格式错误时抛出异常。</summary>
-    T Parse(string value);
+    /// <summary>Format decoded text; return false if storage is too small. XmlWeave supplies escaping.</summary>
+    bool TryFormat(T value, Span<char> destination, out int written);
+    /// <summary>Parse decoded XML text borrowed for this call only.</summary>
+    T Parse(ReadOnlySpan<char> value);
 }
