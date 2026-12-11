@@ -1,6 +1,6 @@
 # XmlWeave
 
-基于 `System.IO.Pipelines` 和增量源生成器的强类型 UTF-8 XML 序列化库，面向 .NET 10、裁剪和 NativeAOT。无运行时反射、DOM 或全文输入合并。MIT 许可证。
+基于 `System.IO.Pipelines` 和增量源生成器的强类型 UTF-8 XML 序列化库，面向 .NET 10、裁剪和 NativeAOT。核心模型读写无运行时反射、DOM 或全文输入合并。MIT 许可证。
 
 **0.2 是破坏性重构。** 读写统一使用 `PipeReader` / `PipeWriter`，旧版同步、string、Span、Stream 和 XElement API 已移除。
 
@@ -118,6 +118,33 @@ await foreach (ReadOnlyMemory<char> chunk in XmlWeaveSerializer.ReadTextAsync(
 生产者返回 `IAsyncEnumerable<ReadOnlyMemory<char>>`；写入支持 UTF-16 代理对跨生产者分块。读取返回解码后的文本，**借用块只在下一次 MoveNextAsync 或枚举器 DisposeAsync 前有效**。需要保存时由调用者复制。处理完当前块再请求下一块可以保持受控内存。
 
 低层 `XmlWeaveReader.ReadAsync` 暴露 StartElement、Attribute、AttributeValue、EndAttribute、EndStartElement、Text、EndElement、EndDocument 事件。名称和值均为借用数据；命名空间在 EndStartElement 校验完成。低层 Writer 每次排入文本/字符串属性后，必须先 `await DrainAsync()` 再进行下一个操作，最后 `await FlushAsync()`。直接调用 Writer.Text 的每块 UTF-16 必须完整；需要跨块代理对时使用 WriteTextAsync。
+
+## 可选的多行文本排版（0.2.2）
+
+`XmlWeaveTextFormatter` 为指定的纯文本元素增加 LF、外围空行和逐行缩进，读取时还原展示层，保留正文自身的空白。普通字符串、属性、空值与默认生成器行为不变；库不预设任何业务字段名。
+
+```csharp
+var formatter = new XmlWeaveTextFormatter(
+    new XmlWeaveTextFormattingOptions(element =>
+        element.NamespaceName.Length == 0 && element.Name == "Content")
+    {
+        IndentChars = "    ",
+        SurroundingLineBreaks = 2
+    });
+
+await formatter.SerializeAsync(writer, note, NoteXmlSerializer.SerializeAsync,
+    cancellationToken: cancellationToken);
+Note copy = await formatter.DeserializeAsync(reader, NoteXmlSerializer.DeserializeAsync,
+    cancellationToken: cancellationToken);
+```
+
+选择器还可读取 `Parent` 和显式列入 `ContextAttributeNames` 的属性，根据上下文决定哪些文本采用块排版；未请求的属性不会为选择器物化。`MaxDepth` 与 `MaxContextAttributeCharacters` 限制活动结构元数据，不限制文档累计长度。
+
+模型生成器与格式化器通过有界 pipe 并行推进，没有整文档缓冲或临时文件。任一阶段失败会取消另一个阶段，并保留最先发生的异常。取消可中断等待中的读取和输出背压。输入、输出 pipe 仍由调用者完成；Stream 适配入口同样保留调用者的流。
+
+格式化写入按块处理正文和属性。还原时只物化当前选中的一个文本值，返回完整模型时结果字符串和集合仍占内存。超过单个 string 容量的原始文本应使用 `ReadTextAsync` / `WriteTextAsync`，不使用需要返回完整字符串的还原接口。
+
+`TransformAsync` 可以只转换 pipe 或 Stream 中的 XML。对于调用者**已经持有**且需要保留注释、命名空间和布局的 XML 树，`Write(Stream, XContainer, ...)` 提供可选适配，不复制或修改输入树；`RestoreText(XElement)` 明确原位还原选中值。核心模型序列化不依赖这些 DOM 适配入口。
 
 ## 模型契约
 
